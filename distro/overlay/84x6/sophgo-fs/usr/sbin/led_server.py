@@ -23,12 +23,14 @@ logger.addHandler(file_handler)
 logger.addHandler(console_handler)
 
 # Flags representing LEDs status
+A2_ERROR_LED = 0
 A2_STATUS_LED = 0
 A2_ALARM_LED = 0
 A2_SSD_STATUS_LED = 0
 A2_SSD_ALARM_LED = 0
 
 # Timers for generating LEDs flicker
+a2_ERROR_LED_timer = 0
 a2_STATUS_LED_timer = 0
 a2_ALARM_LED_timer = 0
 a2_SSD_STATUS_LED_timer = 0
@@ -40,8 +42,25 @@ softfault_active = 0
 alarm_mode = 0  # 0=off, 1=steady on, 2=1Hz flicker
 _led_err_logged = set()
 
-# The four LEDs controlled in this file correspond to the nodes in the DTS
-# with labels of status, error, sata\:green\:disk, and ssd_alarm.
+# The five LEDs controlled in this file correspond to the nodes in the DTS
+# with labels of status, error, alarm, sata\:green\:disk, and ssd_alarm.
+def set_A2_ERROR_LED(status):
+    global A2_ERROR_LED
+    if status in ['on', 'ON']:
+        cmds = ['echo 1 > /sys/class/leds/error/brightness']
+        A2_ERROR_LED = 1
+    elif status in ['off', 'OFF']:
+        cmds = ['echo 0 > /sys/class/leds/error/brightness']
+        A2_ERROR_LED = 0
+    else:
+        return
+    for cmd in cmds:
+        err, res = subprocess.getstatusoutput(cmd)
+        if err != 0 and cmd not in _led_err_logged:
+            _led_err_logged.add(cmd)
+            logger.error(f"Run '{cmd}' err! {res}")
+
+
 def set_A2_STATUS_LED(status):
     global A2_STATUS_LED
     if status in ['on', 'ON']:
@@ -62,10 +81,10 @@ def set_A2_STATUS_LED(status):
 def set_A2_ALARM_LED(status):
     global A2_ALARM_LED
     if status in ['on', 'ON']:
-        cmds = ['echo 1 > /sys/class/leds/error/brightness']
+        cmds = ['echo 1 > /sys/class/leds/alarm/brightness']
         A2_ALARM_LED = 1
     elif status in ['off', 'OFF']:
-        cmds = ['echo 0 > /sys/class/leds/error/brightness']
+        cmds = ['echo 0 > /sys/class/leds/alarm/brightness']
         A2_ALARM_LED = 0
     else:
         return
@@ -79,12 +98,15 @@ def set_A2_ALARM_LED(status):
 def set_A2_SSD_STATUS_LED(status):
     global A2_SSD_STATUS_LED
     if status in ['on', 'ON']:
-        # SE13 binds disk-activity-2hz (2Hz flicker on I/O)
-        cmds = ['echo 0 > /sys/class/leds/sata\:green\:disk/brightness',
-               'echo disk-activity-2hz > /sys/class/leds/sata\:green\:disk/trigger']
+        # SE13 green is ACTIVE_HIGH: bind trigger first (writing 0 to
+        # brightness unbinds it), then force steady-on for idle disk
+        cmds = [
+            'echo disk-activity-2hz > '
+            '/sys/class/leds/sata\\:green\\:disk/trigger',
+            'echo 1 > /sys/class/leds/sata\\:green\\:disk/brightness']
         A2_SSD_STATUS_LED = 1
     elif status in ['off', 'OFF']:
-        cmds = ['echo 1 > /sys/class/leds/sata\:green\:disk/brightness']
+        cmds = ['echo 0 > /sys/class/leds/sata\\:green\\:disk/brightness']
         A2_SSD_STATUS_LED = 0
     else:
         return
@@ -141,6 +163,16 @@ def a2_SSD_STATUS_LED_flicker(interval):
     a2_SSD_STATUS_LED_timer.start()
 
 
+def a2_ERROR_LED_flicker(interval):
+    global A2_ERROR_LED
+    global a2_ERROR_LED_timer
+    status = ['off', 'on'][not A2_ERROR_LED]
+    set_A2_ERROR_LED(status)
+    a2_ERROR_LED_timer = threading.Timer(
+        interval, a2_ERROR_LED_flicker, [interval])
+    a2_ERROR_LED_timer.start()
+
+
 def a2_SSD_ALARM_LED_flicker(interval):
     global A2_SSD_ALARM_LED
     global a2_SSD_ALARM_LED_timer
@@ -151,21 +183,25 @@ def a2_SSD_ALARM_LED_flicker(interval):
     a2_SSD_ALARM_LED_timer.start()
 
 def leds_flicker(name, intvl):
+    global a2_ERROR_LED_timer
     global a2_STATUS_LED_timer
     global a2_ALARM_LED_timer
     global a2_SSD_STATUS_LED_timer
     global a2_SSD_ALARM_LED_timer
-    fun_dic = {'A2_STATUS_LED': a2_STATUS_LED_flicker,
+    fun_dic = {'A2_ERROR_LED': a2_ERROR_LED_flicker,
+               'A2_STATUS_LED': a2_STATUS_LED_flicker,
                'A2_ALARM_LED': a2_ALARM_LED_flicker,
                'A2_SSD_STATUS_LED': a2_SSD_STATUS_LED_flicker,
                'A2_SSD_ALARM_LED': a2_SSD_ALARM_LED_flicker}
 
-    led_timer_dic = {'A2_STATUS_LED': a2_STATUS_LED_timer,
+    led_timer_dic = {'A2_ERROR_LED': a2_ERROR_LED_timer,
+                     'A2_STATUS_LED': a2_STATUS_LED_timer,
                      'A2_ALARM_LED': a2_ALARM_LED_timer,
                      'A2_SSD_STATUS_LED': a2_SSD_STATUS_LED_timer,
                      'A2_SSD_ALARM_LED': a2_SSD_ALARM_LED_timer}
 
-    set_led_dic = {'A2_STATUS_LED': set_A2_STATUS_LED,
+    set_led_dic = {'A2_ERROR_LED': set_A2_ERROR_LED,
+                   'A2_STATUS_LED': set_A2_STATUS_LED,
                    'A2_ALARM_LED': set_A2_ALARM_LED,
                    'A2_SSD_STATUS_LED': set_A2_SSD_STATUS_LED,
                    'A2_SSD_ALARM_LED': set_A2_SSD_ALARM_LED}
@@ -202,12 +238,14 @@ def update_alarm_led():
 
 
 def server():
+    global a2_ERROR_LED_timer
     global a2_STATUS_LED_timer
     global a2_ALARM_LED_timer
     global a2_SSD_STATUS_LED_timer
     global a2_SSD_ALARM_LED_timer
     global temp_active
     global softfault_active
+    a2_ERROR_LED_timer = threading.Timer(1, a2_ERROR_LED_flicker, [1])
     a2_STATUS_LED_timer = threading.Timer(1, a2_STATUS_LED_flicker, [1])
     a2_ALARM_LED_timer = threading.Timer(1, a2_ALARM_LED_flicker, [1])
     a2_SSD_STATUS_LED_timer = threading.Timer(1, a2_SSD_STATUS_LED_flicker, [1])
@@ -217,7 +255,8 @@ def server():
     service.bind(("localhost", 3456))
     service.listen(6)
     logger.info('Led server start at 3456, set status led to 1Hz green.')
-    # SE13: SYS normal = green 1Hz flicker
+    # red off (was ON during boot), green 1Hz flicker
+    set_A2_ERROR_LED('off')
     leds_flicker('A2_STATUS_LED', 0.5)
     set_A2_ALARM_LED('off')
 
@@ -242,6 +281,13 @@ def server():
                         is_cmd_exc = True
                     elif cmd == 'A2_ALARM_LED off':
                         set_A2_ALARM_LED('off')
+                        is_cmd_exc = True
+
+                    elif cmd == 'A2_ERROR_LED on':
+                        set_A2_ERROR_LED('on')
+                        is_cmd_exc = True
+                    elif cmd == 'A2_ERROR_LED off':
+                        set_A2_ERROR_LED('off')
                         is_cmd_exc = True
 
                     elif cmd == 'A2_SSD_STATUS_LED on':
@@ -305,10 +351,9 @@ def server():
                         is_cmd_exc = True
 
                     elif cmd == 'ssd not present':
-                        # SE13: absent = yellow
-                        set_A2_SSD_STATUS_LED('on')
-                        leds_flicker('A2_SSD_ALARM_LED', 0)
-                        set_A2_SSD_ALARM_LED('on')
+                        # SE13: absent = red blink 1Hz
+                        set_A2_SSD_STATUS_LED('off')
+                        leds_flicker('A2_SSD_ALARM_LED', 0.5)
                         is_cmd_exc = True
 
                     conn.send(bytes(f"{cmd}\r\n", encoding="utf8"))

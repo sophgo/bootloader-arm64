@@ -4,24 +4,23 @@
 # 配置区域
 EMMC_SECTOR_B=512
 original_ifs=$IFS
-# Upgrade LED state definitions, aligned to SE13:
-#   upgrading = yellow / success = yellow-blink / fail = red
-# status LED (green, portg4) + error LED (red, portg5); both on = yellow.
-#   led_ota_flash_run      : entering upgrade     -> steady yellow 2s
-#   led_ota_flash_run_flash: per-partition burst  -> yellow blink heartbeat (7 toggles, ends yellow)
-#   led_ota_flash_ok       : upgrade success      -> yellow blink ~2s before reset
+# Upgrade LED state definitions, aligned to SE13 (yellow unavailable on HW):
+#   upgrading = red slow blink 1Hz / success = red fast blink 2Hz / fail = red + error code
+#   Only the error LED (red, GPIO84) is driven; status LED (green) stays off.
+#   led_ota_flash_run      : entering upgrade     -> red slow blink 1Hz
+#   led_ota_flash_run_flash: per-partition burst  -> red slow blink 1Hz
+#   led_ota_flash_ok       : upgrade success      -> green fast blink 2Hz
 #   led_ota_flash_error    : upgrade failed       -> steady red + blink error code N times
 #   LED_OTA_ERROR_FLAG     : error code (1=read script,2=source,3=fip,4=mmc read,5=unzip,6=mmc write)
 led_env_str="
-setenv led_ota_flash_run 'led status on;led error on;sleep 2';
-setenv led_ota_flash_run_flash 'led status on;led error on;sleep 0.1;\
-led status off;led error off;sleep 0.1;led status on;led error on;sleep 0.1;led status off;led error off;sleep 0.1;\
-led status on;led error on;sleep 0.1;led status off;led error off;sleep 0.1;\
-led status on;led error on;sleep 0.1;led status off;led error off;sleep 0.1;led status on;led error on;';
+setenv led_ota_flash_run 'led status off;led error on;sleep 0.5;led error off;sleep 0.5;\
+led error on;sleep 0.5;led error off;sleep 0.5;led error on;';
+setenv led_ota_flash_run_flash 'led status off;led error on;sleep 0.5;led error off;sleep 0.5;\
+led error on;sleep 0.5;led error off;sleep 0.5;led error on;';
 setenv led_ota_flash_ok 'setenv fi 0;while test \$fi -lt 4;do \
-led status on;led error on;sleep 0.25;led status off;led error off;sleep 0.25;setexpr fi \$fi + 1;done';
+led status on;led error off;sleep 0.25;led status off;sleep 0.25;setexpr fi \$fi + 1;done';
 setenv LED_OTA_ERROR_FLAG 0
-setenv led_ota_flash_error 'setenv ledei 0;led status off;led error on;sleep 2;\
+setenv led_ota_flash_error 'env default -a;env save;setenv ledei 0;led status off;led error on;sleep 2;\
 while test \$ledei -lt \$LED_OTA_ERROR_FLAG;do \
 led error off;sleep 0.5;led error on;sleep 0.5;setexpr ledei \$ledei + 1;done;\
 led status off;led error on;sleep 2';
@@ -35,12 +34,12 @@ run led_ota_flash_run
 flash_post_str='
 echo OTA UPDATE DONE
 run led_ota_flash_ok
-if test -z $UBOOT_ENV_SUPPORT_OTA_ENABLE || test $UBOOT_ENV_SUPPORT_OTA_ENABLE != 1; then
-echo "UBOOT ENV SUPPORT OTA DISABLED!!!"
-else
-echo "UBOOT ENV SUPPORT OTA ENABLED!!!"
-env default -a
-saveenv
+if test $UBOOT_ENV_SUPPORT_OTA_ENABLE = 1; then
+	echo "UBOOT ENV SUPPORT OTA ENABLED!!!"
+	setenv bootcmd ${bootcmd_otabak}
+	env delete OTA_UPDATE_FLAG
+	env delete bootcmd_otabak
+	saveenv
 fi
 echo Booting from eMMC...
 mmc dev 0; load mmc 0:1 ${scriptaddr} boot.scr.emmc && source ${scriptaddr}
@@ -59,8 +58,8 @@ function panic() {
     fi
     if [[ "$LAST_PART_NOT_FLASH" == "1" ]] || [[ "$LAST_PART_NOT_FLASH" == "LAST_PART_NOT_FLASH" \
 ]]; then
-        if [ -f $WORK_DIR/sdcard/gpt.gz.bak ]; then
-            mv $WORK_DIR/sdcard/gpt.gz.bak $WORK_DIR/sdcard/gpt.gz
+        if [ -f "$WORK_DIR/gpt.gz.ota_update_bak" ]; then
+            mv "$WORK_DIR/gpt.gz.ota_update_bak" "$WORK_DIR/gpt.gz"
         fi
     fi
     popd &>/dev/null
@@ -69,14 +68,21 @@ function panic() {
     exit 1
 }
 
+function file_validate() {
+    local file
+    # 入参可能为 find 多行结果（如 md5 文件），取首行；单路径场景行为不变
+    file="$(printf '%s\n' "$1" | head -1)"
+    [ -r "$file" ] || panic "$file is not readable"
+}
+
 # 必须是root账户
 if [ ! "$(id -u)" -eq 0 ]; then
     panic "must use root"
 fi
 
-# 检查的工具
+# 检查的工具（pigz: SHELL_NEED_AUTOBOOT_ONCE 重打包路径实际调用）
 need_tools=("systemd" "systemd-run" "tee" "exec" "echo" "bc" "gdisk" "mkimage" "awk" "sed" "tr" \
-"gzip" "dd" "sgdisk" "fdisk" "fuser" "wall" "head")
+"gzip" "pigz" "dd" "sgdisk" "fdisk" "fuser" "wall" "head")
 for tool in "${need_tools[@]}"; do
     if ! command -v "$tool" >/dev/null 2>&1; then
         panic "$tool: cannot find"
@@ -84,6 +90,25 @@ for tool in "${need_tools[@]}"; do
 done
 
 CPU_MODEL=$(awk -F': ' '/model name/{print $2; exit}' /proc/cpuinfo)
+
+# model name 兜底：CV84X2（SDK 标识 cv84x6）内核 compat 模式下 model name 可能输出
+# null/缺行/或 cv186ah（0x27102014 & 0x7 常为 0x1 → 打印 "cv186ah"）。cv84x6 与 cv186ah
+# 同为 CV 系但刷机包/路由路径需保持一致，以 dts 为权威信号二次识别：CV84X2 内核 dts 递归含
+# "cvitek,cv84x6-*" compatible，而真实 bm1688/cv186ah 的 dts 不含。落入歧义集且 dts 含
+# cv84x6 特征时升级为 cv84x6；已确定的 bm1684x/bm1684/bm1688 model name 不作改写。
+case "${CPU_MODEL}" in
+    ""|null|cv186ah)
+        if [ -d /proc/device-tree ]; then
+            _cv_match=$(find -L /proc/device-tree -name compatible -type f \
+                -exec grep -la "cv84x6" {} + 2>/dev/null)
+            if [ -n "${_cv_match}" ]; then
+                CPU_MODEL="cv84x6"
+            fi
+            unset _cv_match
+        fi
+        ;;
+esac
+
 ! [[ "$CPU_MODEL" == "" ]] || panic "cannot get cpu model from /proc/cpuinfo"
 SOC_MODE_CPU_MODEL=("bm1684x" "bm1684" "bm1688" "cv186ah" "cv84x2" "cv84x4" "cv84x6")
 WORK_MODE="ERROR"
@@ -113,6 +138,34 @@ otaenvsetup_str="setenv otaenvset  ';'
 "
 fi
 
+# 检查参数
+LAST_PART_NOT_FLASH=1
+SHELL_NEED_AUTOBOOT_ONCE=""
+SHELL_NEED_AUTOBOOT_ONCE_TEMP_DIR=""
+RUN_WORK_DIR=""
+for arg in "$@"; do
+    case $arg in
+        RUN_WORK_DIR=*)
+            RUN_WORK_DIR="${arg#*=}"
+            shift
+            ;;
+        LAST_PART_NOT_FLASH=*)
+            LAST_PART_NOT_FLASH="${arg#*=}"
+            shift
+            ;;
+        SHELL_NEED_AUTOBOOT_ONCE=*)
+            SHELL_NEED_AUTOBOOT_ONCE="${arg#*=}"
+            SHELL_NEED_AUTOBOOT_ONCE="$(readlink -f "${SHELL_NEED_AUTOBOOT_ONCE}")"
+            shift
+            ;;
+        SHELL_NEED_AUTOBOOT_ONCE_TEMP_DIR=*)
+            SHELL_NEED_AUTOBOOT_ONCE_TEMP_DIR="${arg#*=}"
+            SHELL_NEED_AUTOBOOT_ONCE_TEMP_DIR="$(readlink -f "${SHELL_NEED_AUTOBOOT_ONCE_TEMP_DIR}")"
+            shift
+            ;;
+    esac
+done
+
 # 启动后台服务，依赖systemd
 DDR_SHELL_FILE="/dev/shm/ota_shell.sh"
 SHELL_FILE="$(readlink -f "${BASH_SOURCE[0]}")"
@@ -121,15 +174,25 @@ if [[ "$SHELL_FILE" != "${DDR_SHELL_FILE}" ]]; then
     cp "$SHELL_FILE" "${DDR_SHELL_FILE}"
     chmod +x "${DDR_SHELL_FILE}"
     cd /
-    # systemctl stop sophon-ota-update.service
-    # systemctl reset-failed sophon-ota-update.service
-    # rm /run/systemd/transient/sophon-ota-update.service
-    # systemctl daemon-reload
-    systemd-run --unit=sophon-ota-update.service --collect bash -c "${DDR_SHELL_FILE} $(dirname \
-$SHELL_FILE) ${LAST_PART_NOT_FLASH}"
+    sudo systemctl stop sophon-ota-update.service 2>/dev/null
+    sudo systemctl reset-failed sophon-ota-update.service 2>/dev/null
+    sudo rm /run/systemd/transient/sophon-ota-update.service 2>/dev/null
+    sudo systemctl daemon-reload 2>/dev/null
+    # systemd-run 的 bash -c 参数在远端 shell 解析；参数来自外部刷机包路径，
+    # 必须逐参数单引号转义，防止特殊字符（空格/引号/$）导致注入。
+    _sh_quote() { printf "'%s'" "${1//\'/\'\\\'\'}"; }
+    _ota_run_cmd=""
+    for _ota_arg in \
+        "$DDR_SHELL_FILE" \
+        "RUN_WORK_DIR=$(dirname "$SHELL_FILE")" \
+        "LAST_PART_NOT_FLASH=${LAST_PART_NOT_FLASH}" \
+        "SHELL_NEED_AUTOBOOT_ONCE=${SHELL_NEED_AUTOBOOT_ONCE}" \
+        "SHELL_NEED_AUTOBOOT_ONCE_TEMP_DIR=${SHELL_NEED_AUTOBOOT_ONCE_TEMP_DIR}"; do
+        _ota_run_cmd+="$(_sh_quote "$_ota_arg") "
+    done
+    systemd-run --unit=sophon-ota-update.service --collect bash -c "$_ota_run_cmd"
     if [[ "$?" != "0" ]]; then
-        systemd-run --unit=sophon-ota-update.service bash -c "${DDR_SHELL_FILE} $(dirname \
-$SHELL_FILE) ${LAST_PART_NOT_FLASH}"
+        systemd-run --unit=sophon-ota-update.service bash -c "$_ota_run_cmd"
     fi
     systemctl status sophon-ota-update.service --no-page -l
     echo "[INFO] ota server started, check status use: \"systemctl status sophon-ota-update.service \
@@ -146,28 +209,39 @@ fi
 
 # 配置日志能力
 LOGFILE="$(readlink -f "${BASH_SOURCE[0]}").log"
-rm -f $LOGFILE*
+rm -f "${LOGFILE}"*
 exec > >(tee -a "$LOGFILE") 2>&1
 
-echo "[INFO] ota update tool, version: v1.2.0"
+echo "[INFO] ota update tool, version: v1.5.8"
 
-WORK_DIR="$1"
-echo "[INFO] work dir: $WORK_DIR"
-cd $WORK_DIR
-
-if [[ "$2" == "LAST_PART_NOT_FLASH" ]]; then
-    LAST_PART_NOT_FLASH="1"
-    echo "[INFO] LAST_PART_NOT_FLASH mode enable"
+WORK_DIR=""
+if [ ! -d "${RUN_WORK_DIR}/sdcard" ]; then
+    echo "[INFO] cannot find sdcard, maybe in sdcard ..."
+    md5file=$(find "${RUN_WORK_DIR}" -type f -name "*md5*")
+    file_validate "${md5file}"
+    file_validate "${RUN_WORK_DIR}/BOOT"
+    file_validate "${RUN_WORK_DIR}/boot.scr"
+    WORK_DIR=$(realpath "${RUN_WORK_DIR}")
 else
+    WORK_DIR="$RUN_WORK_DIR"/sdcard
+fi
+echo "[INFO] work dir: $WORK_DIR"
+WORD_DIR_ROOTFS_RW_REPACK="${SHELL_NEED_AUTOBOOT_ONCE_TEMP_DIR}/ota_update_rootfs_rw_repack_temp"
+echo "[INFO] work dir rootfs rw repack: $WORD_DIR_ROOTFS_RW_REPACK"
+pushd "$WORK_DIR" || panic "cannot pushd $WORK_DIR, please check files healthy"
+
+if [[ "$LAST_PART_NOT_FLASH" == "0" ]]; then
     LAST_PART_NOT_FLASH="0"
     echo "[INFO] LAST_PART_NOT_FLASH mode disable"
+else
+    LAST_PART_NOT_FLASH="1"
+    echo "[INFO] LAST_PART_NOT_FLASH mode enable"
 fi
 
-function file_validate() {
-    local file
-    file=$(eval echo \$1)
-    [ -r ${file} ] || panic "$i \"$file\" is not readable"
-}
+if [[ "$SHELL_NEED_AUTOBOOT_ONCE" != "" ]]; then
+    echo "[INFO] SHELL_NEED_AUTOBOOT_ONCE is $SHELL_NEED_AUTOBOOT_ONCE"
+    file_validate "${SHELL_NEED_AUTOBOOT_ONCE}"
+fi
 
 # 记录系统信息
 echo "-----------------------------------------------------------"
@@ -182,52 +256,162 @@ lsusb >>"$LOGFILE"
 lspci >>"$LOGFILE"
 top -n1 >>"$LOGFILE"
 
-pushd sdcard
-if [[ "$?" != "0" ]]; then
-    panic "cannot pushd $WORK_DIR/sdcard, please check files healthy"
-fi
-
 # 使用MD5文件进行刷机包校验
 echo "[INFO] md5 check start"
 md5file=$(find . -type f -name "*md5*")
-file_validate ${md5file}
-md5sum -c ${md5file} &>>"$LOGFILE" || panic "md5 check error!!!"
+file_validate "${md5file}"
+md5sum -c "${md5file}" &>>"$LOGFILE" || panic "md5 check error!!!"
 echo "[INFO] md5 check success"
+
+ota_cleanup() {
+    wall "[OTA INFO] clean ..."
+    echo "[INFO] clean ..."
+	if [[ "$LAST_PART_NOT_FLASH" == "1" ]]; then
+        if [ -f "$WORK_DIR/gpt.gz.ota_update_bak" ]; then
+            mv "$WORK_DIR/gpt.gz.ota_update_bak" "$WORK_DIR/gpt.gz"
+        fi
+    fi
+    if [[ "$SHELL_NEED_AUTOBOOT_ONCE" != "" ]]; then
+        if [[ -d "${WORD_DIR_ROOTFS_RW_REPACK}" ]]; then
+            umount "${WORD_DIR_ROOTFS_RW_REPACK}/rootfs_rw_part_dir" 2>/dev/null
+            if [[ "$(ls "$WORK_DIR"/rootfs_rw.*-of-*.gz.bak 2>/dev/null | wc -l)" != "0" ]]; then
+                pushd "${WORK_DIR}"
+                    rm -f rootfs_rw.*-of-*.gz
+                    for f in rootfs_rw.*-of-*.gz.bak; do mv "$f" "${f%.bak}"; done
+                popd
+            fi
+        fi
+    fi
+    mount -a
+	exit 0
+}
+trap ota_cleanup EXIT SIGHUP SIGINT SIGQUIT SIGTERM
+
+# 配置RW分区中的自动启动脚本
+if [[ "$SHELL_NEED_AUTOBOOT_ONCE" != "" ]]; then
+    echo "[INFO] configure rootfs_rw partition auto rootfs_rw once script start"
+    if [[ "${WORD_DIR_ROOTFS_RW_REPACK}" == "" ]]; then
+        panic "work dir rootfs rw repack not set"
+    fi
+    RANDOM_STR="$(openssl rand -hex 8)"
+    umount "${WORD_DIR_ROOTFS_RW_REPACK}/rootfs_rw_part_dir" 2>/dev/null
+    rm -rf "${WORD_DIR_ROOTFS_RW_REPACK}"
+    mkdir -p "${WORD_DIR_ROOTFS_RW_REPACK}"
+    # 需要RW分区X2大小的内存空间
+    cp "${WORK_DIR}"/rootfs_rw.*-of-*.gz "${WORD_DIR_ROOTFS_RW_REPACK}/"
+    pushd "${WORD_DIR_ROOTFS_RW_REPACK}/" >/dev/null
+        echo "[INFO] dec rootfs_rw partition start"
+        ls rootfs_rw.*-of-*.gz | sort -V | xargs cat | \
+gunzip -c > rootfs_rw.part || panic "dec rootfs_rw partition error"
+        mkdir rootfs_rw_part_dir
+        mount rootfs_rw.part rootfs_rw_part_dir || panic "mount rootfs_rw partition error"
+        mkdir -p rootfs_rw_part_dir/overlay/etc/systemd/system/
+        mkdir -p rootfs_rw_part_dir/overlay/etc/systemd/system/multi-user.target.wants/
+        mkdir -p rootfs_rw_part_dir/overlay/usr/sbin/
+        echo "[Unit]
+Description=autoboot after ota update, server id is ${RANDOM_STR}
+After=network.target bmrt_setup.service bmrt_loadko.service
+
+[Service]
+Type=oneshot
+ExecStart=/bin/bash -c /usr/sbin/ota_autoboot_once_${RANDOM_STR}.sh
+ExecStartPost=/bin/systemctl disable ota_autoboot_once_${RANDOM_STR}.service
+
+[Install]
+WantedBy=multi-user.target" > \
+rootfs_rw_part_dir/overlay/etc/systemd/system/ota_autoboot_once_${RANDOM_STR}.service
+        cp "${SHELL_NEED_AUTOBOOT_ONCE}" rootfs_rw_part_dir/overlay/usr/sbin/ota_autoboot_once_${RANDOM_STR}.sh \
+|| panic "copy ota_autoboot_once script error"
+        chmod +x rootfs_rw_part_dir/overlay/usr/sbin/ota_autoboot_once_${RANDOM_STR}.sh
+        pushd rootfs_rw_part_dir/overlay/etc/systemd/system/multi-user.target.wants/ >/dev/null
+            ln -s ../ota_autoboot_once_${RANDOM_STR}.service ota_autoboot_once_${RANDOM_STR}.service
+        popd
+        echo "[INFO] creat ota_autoboot_once_${RANDOM_STR}.service success"
+        sync
+        umount rootfs_rw_part_dir || panic "umount rootfs_rw partition error"
+        sync
+        rm -rf rootfs_rw.*-of-*.gz
+        rm -rf rootfs_rw_part_dir
+        SECTOR_BYTES=512
+        chunk_size=200704
+        count=1
+        offset=0
+        part_name="rootfs_rw"
+        size=$(du -b rootfs_rw.part | awk '{print $1}')
+        size=$(expr \( ${size} + ${SECTOR_BYTES} - 1 \) / ${SECTOR_BYTES})
+        function compute_round_quotient()
+        {
+            local total_size=$1
+            local unit_size=$2
+            [ ${unit_size} -gt 0 ] || panic "bad unit_size ${unit_size} in compute_round_quotient()"
+            expr \( ${total_size} + ${unit_size} - 1 \) / ${unit_size}
+        }
+        limit=$(compute_round_quotient ${size} ${chunk_size})
+        while true; do
+            filename=${part_name}.${count}-of-${limit};
+            if [ ${size} -lt ${chunk_size} ]; then
+                chunk_size=${size}
+            fi
+            dd status=none if=rootfs_rw.part of="${filename}" bs=${SECTOR_BYTES} \
+skip=${offset} count=${chunk_size} || panic "dd create part ${filename} from rootfs_rw.part error"
+            pigz -v "$filename" || panic "gzip part ${filename} error"
+            count=$(expr ${count} + 1)
+            offset=$(expr ${offset} + ${chunk_size})
+            echo "[INFO] create part ${filename} success, size: ${chunk_size} sectors, offset: ${offset} sectors"
+            size=$(expr ${size} - ${chunk_size}) || break
+        done
+        rm -f rootfs_rw.part
+        md5sum rootfs_rw.*-of-*.gz > rootfs_rw.md5
+    popd >/dev/null
+    pushd "${WORK_DIR}" >/dev/null
+        ls rootfs_rw.*-of-*.gz | sort -V | xargs -I{} mv {} {}.bak
+        cp "${WORD_DIR_ROOTFS_RW_REPACK}"/rootfs_rw.*-of-*.gz ./
+    popd
+fi
 
 # 确定刷机包大小和刷机后占空空间
 echo "[INFO] check update size check start"
 set >>"$LOGFILE"
+if [[ "$(find . -type f -name "partition*xml" | wc -l)" != "1" ]]; then
+    panic "Unable to find one and only one partition.xml file."
+fi
 xmlfile=$(find . -type f -name "partition*xml")
-file_validate ${xmlfile}
-OTA_NEW_PACKAGE_GPT_PART_SIZE_KB=$(cat ${xmlfile} | grep "<physical_partition " | awk -F'"' '{print \
-$2}')
-OTA_NEW_ALL_PART_SIZE_KB=$(cat ${xmlfile} | grep "<partition " | awk -F'"' '{print $4}' | paste \
--sd+ - | bc)
+file_validate "${xmlfile}"
+# partition 表尺寸单位可能为 size_in_kb（bm1688 等）或 size_in_sectors（CV84X2，512B/扇区）。
+# ota 内部统一按 KB 计算，故 sectors 值需 ÷2 折算为 KB（1 sector = 0.5KB）。
+OTA_PARTITION_XML_KBDIV=1
+if grep -q "size_in_sectors" "${xmlfile}"; then
+    OTA_PARTITION_XML_KBDIV=2
+fi
+OTA_NEW_PACKAGE_GPT_PART_SIZE_KB=$(echo "$(cat ${xmlfile} | grep "<physical_partition " | awk -F'"' \
+'{print $2}') / $OTA_PARTITION_XML_KBDIV" | bc)
+OTA_NEW_ALL_PART_SIZE_KB=$(echo "$(cat ${xmlfile} | grep "<partition " | awk -F'"' '{print $4}' | \
+paste -sd+ - | bc) / $OTA_PARTITION_XML_KBDIV" | bc)
 OTA_NEW_LAST_PACK_NAME=$(cat ${xmlfile} | grep "<partition " | tail -n1 | awk -F'"' '{print $2}' | \
 tr '[:upper:]' '[:lower:]')
 OTA_EMMC_SIZE_KB=$(echo "$(lsblk -b | grep '^mmcblk0' | head -n1 | awk -F' ' '{print $4}') / 1024" \
 | bc)
 OTA_EMMC_SIZE_B=$(lsblk -b | grep '^mmcblk0' | head -n1 | awk -F' ' '{print $4}')
 OTA_GPT_TEMP_FILE="/dev/shm/ota_gpt"
-rm -f ${OTA_GPT_TEMP_FILE}
-rm -f ${OTA_GPT_TEMP_DISK_FILE}
-gzip -cd gpt.gz >${OTA_GPT_TEMP_FILE}
-OTA_GPT_TEMP_DISK_FILE=${OTA_GPT_TEMP_FILE}.disk
-dd if=${OTA_GPT_TEMP_FILE} of=${OTA_GPT_TEMP_DISK_FILE} || panic "dd write ota info to file \
+rm -f "${OTA_GPT_TEMP_FILE}"
+gzip -cd gpt.gz >"${OTA_GPT_TEMP_FILE}"
+OTA_GPT_TEMP_DISK_FILE="${OTA_GPT_TEMP_FILE}.disk"
+rm -f "${OTA_GPT_TEMP_DISK_FILE}"
+dd if="${OTA_GPT_TEMP_FILE}" of="${OTA_GPT_TEMP_DISK_FILE}" || panic "dd write ota info to file \
 ${OTA_GPT_TEMP_DISK_FILE} error"
-dd if=/dev/null of=${OTA_GPT_TEMP_DISK_FILE} bs=1 count=1 seek=${OTA_EMMC_SIZE_B} || panic "dd \
+dd if=/dev/null of="${OTA_GPT_TEMP_DISK_FILE}" bs=1 count=1 seek=${OTA_EMMC_SIZE_B} || panic "dd \
 sparse file ${OTA_GPT_TEMP_DISK_FILE} error"
-gdisk -l ${OTA_GPT_TEMP_DISK_FILE} 2>&1 >>"$LOGFILE"
+gdisk -l "${OTA_GPT_TEMP_DISK_FILE}" 2>&1 >>"$LOGFILE"
 # 获取emmc扇区大小
-OTA_NEW_SECTOR_SIZE=$(gdisk -l ${OTA_GPT_TEMP_DISK_FILE} 2>&1 | grep "ector size" | awk -F' ' \
+OTA_NEW_SECTOR_SIZE=$(gdisk -l "${OTA_GPT_TEMP_DISK_FILE}" 2>&1 | grep "ector size" | awk -F' ' \
 '{print $4}' | awk -F'/' '{print $1}')
 if [[ "$EMMC_SECTOR_B" != "$OTA_NEW_SECTOR_SIZE" ]]; then
     panic "get emmc sector size [$OTA_NEW_SECTOR_SIZE] not is default size [$EMMC_SECTOR_B], please \
 check emmc and gdisk tool"
 fi
-OTA_NEW_GPT_END_SECTOR=$(gdisk -l ${OTA_GPT_TEMP_DISK_FILE} 2>&1 | tail -n1 | awk -F' ' '{print \
+OTA_NEW_GPT_END_SECTOR=$(gdisk -l "${OTA_GPT_TEMP_DISK_FILE}" 2>&1 | tail -n1 | awk -F' ' '{print \
 $3}')
-OTA_NEW_GPT_END_PART_START=$(gdisk -l ${OTA_GPT_TEMP_DISK_FILE} 2>&1 | tail -n1 | awk -F' ' '{print \
+OTA_NEW_GPT_END_PART_START=$(gdisk -l "${OTA_GPT_TEMP_DISK_FILE}" 2>&1 | tail -n1 | awk -F' ' '{print \
 $2}')
 OTA_NEW_GPT_END_SIZE_KB=$(echo "$OTA_NEW_SECTOR_SIZE * $OTA_NEW_GPT_END_SECTOR / 1024" | bc)
 OTA_NEW_MAX_SIZE_KB=0
@@ -293,24 +477,55 @@ fi
 echo "[INFO] check update size check success"
 
 # 判断fip是否和芯片相配合
-file_validate boot.cmd
-file_validate boot_emmc.cmd
+file_validate "boot.cmd"
+file_validate "boot_emmc.cmd"
 OTA_PACK_READ_FILE_CMD="load"
-if [[ "$(cat boot.cmd | grep -a ^tftp | wc -l)" != "0" ]]; then
+if [[ "$(grep -a '^tftp' boot.cmd | wc -l)" != "0" ]]; then
     OTA_PACK_READ_FILE_CMD="tftp"
-elif [[ "$(cat boot.cmd | grep -a ^cvi_utask | wc -l)" != "0" ]]; then
+elif [[ "$(grep -a '^cvi_utask' boot.cmd | wc -l)" != "0" ]]; then
     OTA_PACK_READ_FILE_CMD="cvi_utask"
-elif [[ "$(cat boot.cmd | grep -a ^load | wc -l)" != "0" ]]; then
+elif [[ "$(grep -a '^load' boot.cmd | wc -l)" != "0" ]]; then
     OTA_PACK_READ_FILE_CMD="load"
 else
     panic "cannot get update pack type"
 fi
-OTA_EMMC_UPDATE_CMD_FILE=$(cat boot_emmc.cmd | grep -a "^${OTA_PACK_READ_FILE_CMD}" | \
+OTA_EMMC_UPDATE_CMD_FILE=$(grep -a "^${OTA_PACK_READ_FILE_CMD}" boot_emmc.cmd | \
 grep boot_emmc | awk -F' ' '{print $NF}' | awk -F'/' '{print $NF}')
-OTA_FIP_UPDATE_CMD_FILE=$(cat boot.cmd | grep -a "^${OTA_PACK_READ_FILE_CMD}" | \
+OTA_FIP_UPDATE_CMD_FILE=$(grep -a "^${OTA_PACK_READ_FILE_CMD}" boot.cmd | \
 head -n1 | awk -F' ' '{print $NF}' | awk -F'/' '{print $NF}')
-file_validate ${OTA_FIP_UPDATE_CMD_FILE}
-OTA_FIP_FILE=$(cat $OTA_FIP_UPDATE_CMD_FILE | grep -a "^${OTA_PACK_READ_FILE_CMD}" | \
+# 分区刷机段完整性校验（2026-08-28 OTA 死循环事故）：
+# 残缺包（构建时 mcopy 失败、分区 .gz 镜像缺失）的 boot_emmc.cmd 只剩 gpt 段，
+# 后续流程会静默生成仅含 fip+gpt 的刷机脚本，刷完无收尾（不恢复 /boot/boot.scr.emmc）
+# → 设备陷入 OTA 循环。这里在预检阶段拦截：
+# ① 每个 boot_emmc-*.cmd 引用的分区镜像 .gz 必须存在且非空；
+# ② boot_emmc.cmd 至少要含 4 个分区刷机段（gpt+boot+rootfs+data 是最小可用集）。
+if [[ -z "${OTA_EMMC_UPDATE_CMD_FILE// /}" ]]; then
+    panic "boot_emmc.cmd has no boot_emmc-*.cmd partition sections, package looks incomplete"
+fi
+OTA_EMMC_SECTION_COUNT=0
+for _sec in ${OTA_EMMC_UPDATE_CMD_FILE}; do
+    [[ -z "$_sec" ]] && continue
+    file_validate "${_sec}"
+    OTA_EMMC_SECTION_COUNT=$((OTA_EMMC_SECTION_COUNT + 1))
+    # 校验该段引用的每个分区镜像文件（.scr 是 mkimage 二进制，load 行可直接 grep -a）
+    for _img in $(grep -a "^${OTA_PACK_READ_FILE_CMD} " "${_sec}" | awk -F' ' '{print $NF}' \
+| awk -F'/' '{print $NF}'); do
+        [[ -z "$_img" ]] && continue
+        [[ "$_img" == *.cmd || "$_img" == *.scr ]] && continue
+        if [[ ! -s "$_img" ]]; then
+            panic "partition image $_img (referenced by ${_sec}) is missing or empty, \
+package looks incomplete (broken build?)"
+        fi
+    done
+done
+unset _sec _img
+if [[ "$OTA_EMMC_SECTION_COUNT" -lt 4 ]]; then
+    panic "boot_emmc.cmd only has ${OTA_EMMC_SECTION_COUNT} partition section(s), \
+expect at least 4 (gpt/boot/rootfs/data), package looks incomplete"
+fi
+echo "[INFO] boot_emmc.cmd partition sections: ${OTA_EMMC_SECTION_COUNT}, images all present"
+file_validate "${OTA_FIP_UPDATE_CMD_FILE}"
+OTA_FIP_FILE=$(grep -a "^${OTA_PACK_READ_FILE_CMD}" "$OTA_FIP_UPDATE_CMD_FILE" | \
 awk -F' ' '{print $NF}' | awk -F'/' '{print $NF}')
 if [[ "$OTA_FIP_UPDATE_CMD_FILE" == "" ]]; then
     panic "cannot find fip update cmd file"
@@ -320,12 +535,13 @@ if [[ "$OTA_FIP_FILE" == "" ]]; then
 fi
 echo "[INFO] Check fip file and chip type start"
 if [[ "${CPU_MODEL}" == "bm1684x" ]] || [[ "${CPU_MODEL}" == "bm1684" ]]; then
-    if [[ "$(grep -ra ${CPU_MODEL}- ${OTA_FIP_FILE} | wc -l)" == "0" ]]; then
+    if [[ "$(grep -ra ${CPU_MODEL}- "${OTA_FIP_FILE}" | wc -l)" == "0" ]]; then
         panic "chip is ${CPU_MODEL}, but fip file not have info about it"
     fi
-elif [[ "${CPU_MODEL}" == "bm1688" ]] || [[ "${CPU_MODEL}" == "cv186ah" ]]; then
-    if [[ "$(grep -ra CVBL01 ${OTA_FIP_FILE} | wc -l)" == "0" ]] || \
-[[ "$(grep -ra CVLD02 ${OTA_FIP_FILE} | wc -l)" == "0" ]]; then
+elif [[ "${CPU_MODEL}" == "bm1688" ]] || [[ "${CPU_MODEL}" == "cv186ah" ]] \
+|| [[ "${CPU_MODEL}" == "cv84x6" ]]; then
+    if [[ "$(grep -ra CVBL01 "${OTA_FIP_FILE}" | wc -l)" == "0" ]] || \
+[[ "$(grep -ra CVLD02 "${OTA_FIP_FILE}" | wc -l)" == "0" ]]; then
         panic "chip is ${CPU_MODEL}, but fip file not have info about it"
     fi
 fi
@@ -334,9 +550,9 @@ echo "[INFO] Check fip file and chip type success"
 # 缩小最后一个分区，空出刷机包大小的空间
 echo "[INFO] resize last part to write update pack start"
 set >>"$LOGFILE"
-OTA_LAST_DEVICE=/dev/$(lsblk -o NAME /dev/mmcblk0 | tail -n1 | sed 's|└─||g')
+OTA_LAST_DEVICE=/dev/$(lsblk -l -o NAME /dev/mmcblk0 | tail -n1)
 OTA_LAST_DEVICE_MOUNT_POINT=$(df | grep "${OTA_LAST_DEVICE}" | awk -F' ' '{print $6}')
-OTA_LAST_DEVICE_SIZE_KB=$(echo "$(lsblk -b ${OTA_LAST_DEVICE} | tail -n1 | awk -F' ' '{print $4}') \
+OTA_LAST_DEVICE_SIZE_KB=$(echo "$(lsblk -b "${OTA_LAST_DEVICE}" | tail -n1 | awk -F' ' '{print $4}') \
 / 1024" | bc)
 OTA_PACK_NUM=$(ls -l ./ | wc -l)
 # 最后一个分区后预留100MB空间，并且每一个包开始都是一个扇区对齐
@@ -356,23 +572,120 @@ fuser -mk "${OTA_LAST_DEVICE}"
 fuser -mk "${OTA_LAST_DEVICE}"
 fuser -mk "${OTA_LAST_DEVICE}"
 fuser -mk "${OTA_LAST_DEVICE}"
-sleep 5
-fuser -mk "${OTA_LAST_DEVICE}"
 echo "[INFO] kill process of ${OTA_LAST_DEVICE_MOUNT_POINT} success"
-umount -f ${OTA_LAST_DEVICE}
-if [[ "$(df | grep ${OTA_LAST_DEVICE} | wc -l)" != "0" ]]; then
+for i in {1..50}; do
+    fuser -mk "${OTA_LAST_DEVICE}"
+    umount -f "${OTA_LAST_DEVICE}"
+    df | grep "${OTA_LAST_DEVICE}"
+done
+if [[ "$(df | grep "${OTA_LAST_DEVICE}" | wc -l)" != "0" ]]; then
     panic "umount ${OTA_LAST_DEVICE} error!!!"
 fi
-e2fsck -yf ${OTA_LAST_DEVICE}
-resize2fs ${OTA_LAST_DEVICE} ${OTA_LAST_DEVICE_NEW_SIZE_KB}K -f
-if [[ "$?" != "0" ]]; then
-    panic "resize2fs ${OTA_LAST_DEVICE} -> ${OTA_LAST_DEVICE_NEW_SIZE_KB}K, please check if your \
+# 把最后一个分区的文件系统腾出一段尾部空间，供刷机包写入。
+#
+# ext4 走 e2fsck + resize2fs 缩容。
+# f2fs 只能离线缩容（resize.f2fs 启动会先做未挂载检查），此处已经 umount，加上 -s 即可。
+# 两种模式都**先试缩容**：缩容成功就已经腾出尾部空间，而且不像重建那样要求刷机包不在最后一个
+# 分区上；只有缩容做不到（旧数据装不下目标尺寸）才退回：保留数据（LAST_PART_NOT_FLASH=1）直接
+# panic，全量刷机（=0）按目标尺寸重建一个空 f2fs —— 重建会抹掉分区上的一切，走那条路之前必须
+# 先确认刷机包不在这块分区上。
+# 坑：resize.f2fs 在"目标装不下数据"时**静默不动且退出码仍为 0**，所以要回读超级块核对
+# block_count，核对不过一律按"没缩容"处理，不能带着没缩容的分区继续往下写包。
+#
+# 读 f2fs 超级块里的一个整数字段：f2fs_sb_field <绝对偏移> <字节数> <设备>。
+# 超级块起始偏移 1024，字段均为小端。
+f2fs_sb_field() {
+    local v
+    v=$(od -A n -j "$1" -N "$2" -t u1 "$3" 2>/dev/null | \
+        awk '{ for (i = 1; i <= NF; i++) v += $i * 256 ^ (i - 1); printf "%d", v }')
+    [[ -n "${v}" ]] || return 1
+    printf '%s' "${v}"
+}
+# 与打包链 bm_make_package_sectors.sh 的 F2FS_MKFS_FEATURES 保持一致：设备上重建出来的 f2fs
+# 必须和镜像里的一样带生产级特性（掉电能否检出撕裂的 inode/超级块、孤立即 inode 的去处），
+# 否则全量刷机后 /data 的特性就比打包出来的镜像退化了。
+OTA_F2FS_MKFS_FEATURES="extra_attr,inode_checksum,sb_checksum,lost_found,inode_crtime"
+OTA_LAST_DEVICE_FSTYPE=$(blkid -o value -s TYPE "${OTA_LAST_DEVICE}" 2>/dev/null)
+echo "[INFO] last device ${OTA_LAST_DEVICE} fstype: ${OTA_LAST_DEVICE_FSTYPE:-unknown}"
+OTA_LAST_RESIZE_RC=0
+case "${OTA_LAST_DEVICE_FSTYPE}" in
+    ext2|ext3|ext4)
+        e2fsck -yf "${OTA_LAST_DEVICE}"
+        resize2fs -f "${OTA_LAST_DEVICE}" ${OTA_LAST_DEVICE_NEW_SIZE_KB}K
+        OTA_LAST_RESIZE_RC=$?
+        ;;
+    f2fs)
+        OTA_LAST_DEVICE_NEW_SIZE_SECTORS=$(echo "${OTA_LAST_DEVICE_NEW_SIZE_KB} * 1024 / \
+${EMMC_SECTOR_B}" | bc)
+        # 优先 /usr/local/sbin：rootfs 里 1.16.0 的 f2fs 工具装在那儿（-s 是 1.16 才有的），
+        # 而 /usr/sbin 下可能是不带 -s 的发行版自带版本。
+        OTA_RESIZE_F2FS=/usr/local/sbin/resize.f2fs
+        [[ -x "${OTA_RESIZE_F2FS}" ]] || OTA_RESIZE_F2FS=$(command -v resize.f2fs 2>/dev/null \
+|| true)
+        OTA_F2FS_SHRUNK=0
+        OTA_F2FS_SHRINK_RC=-1
+        if [[ -n "${OTA_RESIZE_F2FS}" && -x "${OTA_RESIZE_F2FS}" ]]; then
+            echo "[INFO] shrink f2fs last partition ${OTA_LAST_DEVICE} -> \
+${OTA_LAST_DEVICE_NEW_SIZE_KB}K (${OTA_LAST_DEVICE_NEW_SIZE_SECTORS} sectors) by ${OTA_RESIZE_F2FS}"
+            "${OTA_RESIZE_F2FS}" -s -t "${OTA_LAST_DEVICE_NEW_SIZE_SECTORS}" "${OTA_LAST_DEVICE}"
+            OTA_F2FS_SHRINK_RC=$?
+            # 超级块内：log_blocksize 在 0x10（偏移 1040）、block_count 在 0x24（偏移 1060），
+            # block_count 的单位是块。
+            OTA_F2FS_LOG_BLOCKSIZE=$(f2fs_sb_field 1040 4 "${OTA_LAST_DEVICE}") || \
+panic "cannot read f2fs superblock from ${OTA_LAST_DEVICE}"
+            OTA_F2FS_BLOCK_COUNT=$(f2fs_sb_field 1060 8 "${OTA_LAST_DEVICE}") || \
+panic "cannot read f2fs superblock from ${OTA_LAST_DEVICE}"
+            OTA_F2FS_BLOCK_COUNT_MAX=$(echo "${OTA_LAST_DEVICE_NEW_SIZE_KB} * 1024 / \
+(2 ^ ${OTA_F2FS_LOG_BLOCKSIZE})" | bc)
+            echo "[INFO] f2fs block_count after shrink: ${OTA_F2FS_BLOCK_COUNT} (must be <= \
+${OTA_F2FS_BLOCK_COUNT_MAX}, resize rc=${OTA_F2FS_SHRINK_RC})"
+            if [[ "${OTA_F2FS_SHRINK_RC}" == "0" && \
+                  "${OTA_F2FS_BLOCK_COUNT}" -le "${OTA_F2FS_BLOCK_COUNT_MAX}" ]]; then
+                OTA_F2FS_SHRUNK=1
+            fi
+        else
+            echo "[WARN] resize.f2fs not found, cannot shrink ${OTA_LAST_DEVICE} offline"
+        fi
+        if [[ "${OTA_F2FS_SHRUNK}" != "1" ]]; then
+            if [[ "${LAST_PART_NOT_FLASH}" == "1" ]]; then
+                panic "f2fs ${OTA_LAST_DEVICE} was not shrunk to ${OTA_LAST_DEVICE_NEW_SIZE_KB}K: \
+resize.f2fs -s -t ${OTA_LAST_DEVICE_NEW_SIZE_SECTORS} on ${OTA_LAST_DEVICE} failed \
+(rc=${OTA_F2FS_SHRINK_RC}, block_count=${OTA_F2FS_BLOCK_COUNT:-?} must be <= \
+${OTA_F2FS_BLOCK_COUNT_MAX:-?}); the data on it does not fit the target size, or resize.f2fs does \
+not support -s (needs f2fs-tools >= 1.16)"
+            fi
+            # 缩容做不到，只能重建 —— 重建会抹掉该分区上的一切，包括刷机包自己，所以先确认包不在
+            # 最后一个分区上。缩容路径（保留数据）没有这个限制。
+            OTA_WORK_DEV=$(df -P "${WORK_DIR}" 2>/dev/null | tail -1 | awk '{print $1}')
+            if [[ "${OTA_WORK_DEV}" == "${OTA_LAST_DEVICE}" ]]; then
+                panic "the update pack is on ${OTA_LAST_DEVICE} (${WORK_DIR}), but its f2fs \
+filesystem could not be shrunk and has to be recreated, which would erase the pack itself; \
+extract the pack onto another partition (e.g. /var/tmp) and run again"
+            fi
+            OTA_MKFS_F2FS=/usr/local/sbin/mkfs.f2fs
+            [[ -x "${OTA_MKFS_F2FS}" ]] || OTA_MKFS_F2FS=$(command -v mkfs.f2fs 2>/dev/null || true)
+            [[ -n "${OTA_MKFS_F2FS}" && -x "${OTA_MKFS_F2FS}" ]] || panic "last partition \
+${OTA_LAST_DEVICE} is f2fs but mkfs.f2fs not found"
+            echo "[INFO] full flash onto f2fs last partition (pack on ${OTA_WORK_DEV}), recreate \
+it at ${OTA_LAST_DEVICE_NEW_SIZE_KB}K by ${OTA_MKFS_F2FS}"
+            "${OTA_MKFS_F2FS}" -O "${OTA_F2FS_MKFS_FEATURES}" -f "${OTA_LAST_DEVICE}" \
+                "${OTA_LAST_DEVICE_NEW_SIZE_SECTORS}"
+            OTA_LAST_RESIZE_RC=$?
+        fi
+        ;;
+    *)
+        panic "cannot determine filesystem type of last partition ${OTA_LAST_DEVICE} (got \
+'${OTA_LAST_DEVICE_FSTYPE}')"
+        ;;
+esac
+if [[ "${OTA_LAST_RESIZE_RC}" != "0" ]]; then
+    panic "resize ${OTA_LAST_DEVICE} -> ${OTA_LAST_DEVICE_NEW_SIZE_KB}K failed, please check if your \
 eMMC partition is healthy"
 fi
 mount -a
-cd $WORK_DIR/sdcard
+cd "$WORK_DIR"
 if [[ "$?" != "0" ]]; then
-    panic "cannot cd $WORK_DIR/sdcard, please check files healthy"
+    panic "cannot cd $WORK_DIR, please check files healthy"
 fi
 echo "[INFO] resize last part to write update pack success"
 
@@ -380,20 +693,20 @@ echo "[INFO] resize last part to write update pack success"
 # 分区表文件中
 if [[ "$LAST_PART_NOT_FLASH" == "1" ]]; then
     echo "[INFO] LAST_PART_NOT_FLASH mode, need change gpt info"
-    sgdisk -e ${OTA_GPT_TEMP_DISK_FILE} || panic "sgdisk change file ${OTA_GPT_TEMP_DISK_FILE} \
+    sgdisk -e "${OTA_GPT_TEMP_DISK_FILE}" || panic "sgdisk change file ${OTA_GPT_TEMP_DISK_FILE} \
 error"
-    OTA_GPT_PART_NUM=$(fdisk -l ${OTA_GPT_TEMP_DISK_FILE} 2>&1 | grep "^${OTA_GPT_TEMP_DISK_FILE}" \
+    OTA_GPT_PART_NUM=$(fdisk -l "${OTA_GPT_TEMP_DISK_FILE}" 2>&1 | grep "^${OTA_GPT_TEMP_DISK_FILE}" \
 | wc -l)
     OTA_OLD_GPT_END_PART_END=$(($OTA_OLD_GPT_END_PART_START + $OTA_LAST_DEVICE_NEW_SIZE_KB * 1024 / \
 $EMMC_SECTOR_B))
     echo -e \
 "d\n${OTA_GPT_PART_NUM}\nn\n${OTA_GPT_PART_NUM}\n${OTA_OLD_GPT_END_PART_START}\n${OTA_OLD_GPT_END_PA\
-RT_END}\n0700\nw\nY\n" | gdisk ${OTA_GPT_TEMP_DISK_FILE}
-    gdisk -l ${OTA_GPT_TEMP_DISK_FILE}
-    dd if=${OTA_GPT_TEMP_DISK_FILE} of=${OTA_GPT_TEMP_FILE} bs=1 count=17408 || panic "dd sparse \
+RT_END}\n0700\nw\nY\n" | gdisk "${OTA_GPT_TEMP_DISK_FILE}"
+    gdisk -l "${OTA_GPT_TEMP_DISK_FILE}"
+    dd if="${OTA_GPT_TEMP_DISK_FILE}" of="${OTA_GPT_TEMP_FILE}" bs=1 count=17408 || panic "dd sparse \
 file new info ${OTA_GPT_TEMP_DISK_FILE} to gpt file ${OTA_GPT_TEMP_FILE} error"
-    mv gpt.gz gpt.gz.bak
-    gzip -c ${OTA_GPT_TEMP_FILE} >gpt.gz || panic "gzip file ${OTA_GPT_TEMP_FILE} to gpt.gz error"
+    mv gpt.gz gpt.gz.ota_update_bak
+    gzip -c "${OTA_GPT_TEMP_FILE}" >gpt.gz || panic "gzip file ${OTA_GPT_TEMP_FILE} to gpt.gz error"
     sync
 fi
 
@@ -403,7 +716,7 @@ set >>"$LOGFILE"
 OTA_FIP_FLASH_OFFSET=()
 OTA_FIP_FLASH_SIZE=()
 IFS=$'\n'
-for item in $(cat $OTA_FIP_UPDATE_CMD_FILE | grep -a ^mmc | grep write); do
+for item in $(grep -a '^mmc' "$OTA_FIP_UPDATE_CMD_FILE" | grep write); do
     if [[ -z "$item" ]]; then
         continue
     fi
@@ -417,7 +730,7 @@ for ((item = 0; item < ${#OTA_FIP_FLASH_OFFSET[@]}; item++)); do
 ${OTA_FIP_FLASH_SIZE[$item]}"
 done
 offset=$(echo "$OTA_PACK_WRITE_START_SECTOR + 0" | bc)
-size=$(echo "scale=0; $(stat -c %s $OTA_FIP_FILE) / $EMMC_SECTOR_B + 1" | bc)
+size=$(echo "scale=0; $(stat -c %s "$OTA_FIP_FILE") / $EMMC_SECTOR_B + 1" | bc)
 OTA_FIP_WRITE_OFFSET=$(printf '0x%X' $offset)
 OTA_FIP_WRITE_SIZE=$(printf '0x%X' $size)
 OTA_UPDATE_PACK_WRITE_OFFSET=$(($OTA_FIP_WRITE_OFFSET + $OTA_FIP_WRITE_SIZE))
@@ -447,13 +760,13 @@ for emmc_boot_file in $(echo "${OTA_EMMC_UPDATE_CMD_FILE}"); do
             continue
         fi
     fi
-    for item in $(cat $emmc_boot_file | grep -aE "^${OTA_PACK_READ_FILE_CMD} |^unzip |^mmc write"); do
+    for item in $(grep -aE "^${OTA_PACK_READ_FILE_CMD} |^unzip |^mmc write" "$emmc_boot_file"); do
         if [[ -z "$item" ]]; then
             continue
         fi
         if [[ "$item" == "${OTA_PACK_READ_FILE_CMD} "* ]]; then
             filename="$(echo "$item" | awk -F' ' '{print $NF}' | awk -F'/' '{print $NF}')"
-            size=$(echo "scale=0; $(stat -c %s $filename) / $EMMC_SECTOR_B + 1" | bc)
+            size=$(echo "scale=0; $(stat -c %s "$filename") / $EMMC_SECTOR_B + 1" | bc)
             OTA_EMMC_FILES+=($filename)
             OTA_EMMC_WRITE_OFFSET["$filename"]=$(printf '0x%X' $OTA_UPDATE_PACK_WRITE_OFFSET)
             OTA_EMMC_WRITE_SIZE["$filename"]=$(printf '0x%X' $size)
@@ -485,7 +798,7 @@ echo "[INFO] Generate Upgrade Script start"
 set >>"$LOGFILE"
 OTA_UPDATE_SCRIPT_FILE=$LOGFILE.update.cmd
 random_string=$(< /dev/urandom tr -dc 'A-Za-z0-9' | head -c 10)
-echo "$led_env_str" >>$OTA_UPDATE_SCRIPT_FILE
+echo "$led_env_str" >>"$OTA_UPDATE_SCRIPT_FILE"
 flash_pre_str+="
 # random str: $random_string
 $otaenvsetup_str
@@ -502,9 +815,9 @@ saveenv;fi;echo update flag: \${OTA_UPDATE_FLAG};\
 '
 echo \"OTA UPDATE START...[flag: \${OTA_UPDATE_FLAG}]\";
 "
-echo "$flash_pre_str" >>$OTA_UPDATE_SCRIPT_FILE
+echo "$flash_pre_str" >>"$OTA_UPDATE_SCRIPT_FILE"
 
-echo "if test \${OTA_UPDATE_FLAG} = .; then" >>$OTA_UPDATE_SCRIPT_FILE
+echo "if test \${OTA_UPDATE_FLAG} = .; then" >>"$OTA_UPDATE_SCRIPT_FILE"
 if [[ "${CPU_MODEL}" == "bm1684x" ]] || [[ "${CPU_MODEL}" == "bm1684" ]]; then
     echo "echo Program $OTA_FIP_FILE start
 mmc dev 0
@@ -519,7 +832,7 @@ run led_ota_flash_error
 reset
 fi
 print chip_type
-" >>$OTA_UPDATE_SCRIPT_FILE
+" >>"$OTA_UPDATE_SCRIPT_FILE"
     if [[ " ${OTA_EMMC_FILES[@]} " == *"system."* ]]; then
         flash_update_cmd="sf update \${ramdisk_addr_r} 0x0 0x120000"
     else
@@ -530,14 +843,16 @@ if test \"\$chip_type\" = \"bm1684\"; then sf update \${ramdisk_addr_b} 0x200000
 0x200000; else sf update \${ramdisk_addr_r} 0x200000 0x200000; fi;
 echo update section B done;"
     fi
-    echo "$flash_update_cmd" >>$OTA_UPDATE_SCRIPT_FILE
+    echo "$flash_update_cmd" >>"$OTA_UPDATE_SCRIPT_FILE"
     echo "else
 echo skip SPI flash update.
 fi
 echo Program fip.bin done
-" >>$OTA_UPDATE_SCRIPT_FILE
-elif [[ "${CPU_MODEL}" == "bm1688" ]] || [[ "${CPU_MODEL}" == "cv186ah" ]]; then
+" >>"$OTA_UPDATE_SCRIPT_FILE"
+elif [[ "${CPU_MODEL}" == "bm1688" ]] || [[ "${CPU_MODEL}" == "cv186ah" ]] \
+|| [[ "${CPU_MODEL}" == "cv84x6" ]]; then
     echo "
+cmp.b 0x05207f82 0x05207f83 1; if test \$? -eq 1; then setenv consoledev ttyS2; fi
 echo Program $OTA_FIP_FILE start
 mmc dev 0
 mmc read \${ramdisk_addr_r} ${OTA_FIP_WRITE_OFFSET} ${OTA_FIP_WRITE_SIZE}
@@ -550,24 +865,24 @@ run led_ota_flash_error
 run led_ota_flash_error
 reset
 fi
-" >>$OTA_UPDATE_SCRIPT_FILE
+" >>"$OTA_UPDATE_SCRIPT_FILE"
     for ((item = 0; item < ${#OTA_FIP_FLASH_OFFSET[@]}; item++)); do
         echo "mmc write \${ramdisk_addr_r} ${OTA_FIP_FLASH_OFFSET[$item]} \
-${OTA_FIP_FLASH_SIZE[$item]}" >>$OTA_UPDATE_SCRIPT_FILE
+${OTA_FIP_FLASH_SIZE[$item]}" >>"$OTA_UPDATE_SCRIPT_FILE"
     done
     echo "
 else
 echo skip fip flash.
 fi
 echo Program fip.bin done
-" >>$OTA_UPDATE_SCRIPT_FILE
+" >>"$OTA_UPDATE_SCRIPT_FILE"
 fi
 
 echo "
 run led_ota_flash_run_flash;
 run ota_update_flag_add1;
 fi
-" >>$OTA_UPDATE_SCRIPT_FILE
+" >>"$OTA_UPDATE_SCRIPT_FILE"
 
 for ((item = 0; item < ${#OTA_EMMC_FILES[@]}; item++)); do
     filename=${OTA_EMMC_FILES[$item]}
@@ -601,41 +916,41 @@ run led_ota_flash_error
 reset; fi;
 echo
 echo Program $filename done
-" >>$OTA_UPDATE_SCRIPT_FILE
+" >>"$OTA_UPDATE_SCRIPT_FILE"
 
     echo "
 run led_ota_flash_run_flash;
 run ota_update_flag_add1;
 fi
-" >>$OTA_UPDATE_SCRIPT_FILE
+" >>"$OTA_UPDATE_SCRIPT_FILE"
 
     if [[ "$(($item % 10))" == "0" ]]; then
         echo "
-bm_savelog mmc 0:1 ota_update_$(($item / 10)).log" >>$OTA_UPDATE_SCRIPT_FILE
+bm_savelog mmc 0:1 ota_update_$(($item / 10)).log" >>"$OTA_UPDATE_SCRIPT_FILE"
     fi
 done
 
-echo "$flash_post_str" >>$OTA_UPDATE_SCRIPT_FILE
+echo "$flash_post_str" >>"$OTA_UPDATE_SCRIPT_FILE"
 
-mkimage -A arm64 -O linux -T script -C none -a 0 -e 0 -n "boot.scr" -d $OTA_UPDATE_SCRIPT_FILE \
-$OTA_UPDATE_SCRIPT_FILE.scr
+mkimage -A arm64 -O linux -T script -C none -a 0 -e 0 -n "boot.scr" -d "$OTA_UPDATE_SCRIPT_FILE" \
+"$OTA_UPDATE_SCRIPT_FILE.scr"
 if [[ "$?" != "0" ]]; then
     panic "mkimage error!!!"
 fi
-OTA_UPDATE_SCRIPT_FILE_MD5=$(md5sum $OTA_UPDATE_SCRIPT_FILE.scr | awk -F' ' '{print $1}' | tr -d '\n')
+OTA_UPDATE_SCRIPT_FILE_MD5=$(md5sum "$OTA_UPDATE_SCRIPT_FILE.scr" | awk -F' ' '{print $1}' | tr -d '\n')
 OTA_UPDATE_SCRIPT_FILE_OFFSET=$(($OTA_UPDATE_PACK_WRITE_OFFSET))
-OTA_UPDATE_SCRIPT_FILE_SIZE=$(echo "scale=0; $(stat -c %s $OTA_UPDATE_SCRIPT_FILE.scr) / $EMMC_SECTOR_B + 1" | bc)
+OTA_UPDATE_SCRIPT_FILE_SIZE=$(echo "scale=0; $(stat -c %s "$OTA_UPDATE_SCRIPT_FILE.scr") / $EMMC_SECTOR_B + 1" | bc)
 OTA_UPDATE_PACK_WRITE_OFFSET=$(($OTA_UPDATE_SCRIPT_FILE_OFFSET + $OTA_UPDATE_SCRIPT_FILE_SIZE))
 echo "[INFO] Generate Upgrade Script success"
 
 # 生成刷机启动文件
 echo "[INFO] Generate Upgrade boot Script start"
 set >>"$LOGFILE"
-OTA_UPDATE_BOOT_SCRIPT_FILE=$LOGFILE.boot.cmd
+OTA_UPDATE_BOOT_SCRIPT_FILE="$LOGFILE.boot.cmd"
 
-echo "$led_env_str" >>$OTA_UPDATE_BOOT_SCRIPT_FILE
+echo "$led_env_str" >>"$OTA_UPDATE_BOOT_SCRIPT_FILE"
 
-echo "$otaenvsetup_str" >>$OTA_UPDATE_BOOT_SCRIPT_FILE
+echo "$otaenvsetup_str" >>"$OTA_UPDATE_BOOT_SCRIPT_FILE"
 
 echo "
 setenv otacmd 'run otaenvset;mmc dev 0;\
@@ -646,7 +961,7 @@ run led_ota_flash_error;run led_ota_flash_error;reset;fi;\
 source \${scriptaddr};\
 if test \$? -ne 0; then setenv LED_OTA_ERROR_FLAG 2;run led_ota_flash_error;\
 run led_ota_flash_error;run led_ota_flash_error;reset;fi;\
-'" >>$OTA_UPDATE_BOOT_SCRIPT_FILE
+'" >>"$OTA_UPDATE_BOOT_SCRIPT_FILE"
 
 echo '
 echo OTA update boot start
@@ -665,8 +980,8 @@ echo OTA boot script done, fallback to loop
 while true; do; echo "Please remove the installation medium, then reboot"; sleep 0.5; done;
 ' >>$OTA_UPDATE_BOOT_SCRIPT_FILE
 
-mkimage -A arm64 -O linux -T script -C none -a 0 -e 0 -n "boot.scr" -d $OTA_UPDATE_BOOT_SCRIPT_FILE \
-$OTA_UPDATE_BOOT_SCRIPT_FILE.scr
+mkimage -A arm64 -O linux -T script -C none -a 0 -e 0 -n "boot.scr" -d "$OTA_UPDATE_BOOT_SCRIPT_FILE" \
+"$OTA_UPDATE_BOOT_SCRIPT_FILE.scr"
 if [[ "$?" != "0" ]]; then
     panic "mkimage error!!!"
 fi
@@ -685,8 +1000,8 @@ for ((item = 0; item < ${#OTA_EMMC_FILES[@]}; item++)); do
     echo -e "[INFO] write file $filename
     \t to emmc offset: ${OTA_EMMC_WRITE_OFFSET["$filename"]},
     \t size: ${OTA_EMMC_WRITE_SIZE["$filename"]}"
-    file_validate $filename
-    dd if=$filename of=/dev/mmcblk0 bs=$EMMC_SECTOR_B \
+    file_validate "$filename"
+    dd if="$filename" of=/dev/mmcblk0 bs=$EMMC_SECTOR_B \
 seek=$((${OTA_EMMC_WRITE_OFFSET["$filename"]})) count=$((${OTA_EMMC_WRITE_SIZE["$filename"]})) \
 status=progress
     if [[ "$?" != "0" ]]; then
@@ -695,7 +1010,7 @@ status=progress
 done
 dd if=/dev/zero of=/dev/mmcblk0 bs=$EMMC_SECTOR_B \
 seek=${OTA_UPDATE_SCRIPT_FILE_OFFSET} count=$(($OTA_UPDATE_SCRIPT_FILE_SIZE + 1)) status=progress
-dd if=$OTA_UPDATE_SCRIPT_FILE.scr of=/dev/mmcblk0 bs=$EMMC_SECTOR_B \
+dd if="$OTA_UPDATE_SCRIPT_FILE.scr" of=/dev/mmcblk0 bs=$EMMC_SECTOR_B \
 seek=${OTA_UPDATE_SCRIPT_FILE_OFFSET} count=${OTA_UPDATE_SCRIPT_FILE_SIZE} status=progress
 if [[ "$?" != "0" ]]; then
     panic "Write file $OTA_UPDATE_SCRIPT_FILE.scr to emmc error!!!"
@@ -711,7 +1026,7 @@ if [ ! -f boot.scr.emmc.otabak ]; then
         panic "cp /boot/boot.scr.emmc error!!!"
     fi
 fi
-cp $OTA_UPDATE_BOOT_SCRIPT_FILE.scr /boot/boot.scr.emmc
+cp "$OTA_UPDATE_BOOT_SCRIPT_FILE.scr" /boot/boot.scr.emmc
 if [[ "$?" != "0" ]]; then
     panic "cp $OTA_UPDATE_BOOT_SCRIPT_FILE.scr error!!!"
 fi
@@ -728,8 +1043,8 @@ echo "[INFO] chack pack md5sum on emmc start ..."
 set >>"$LOGFILE"
 OTA_FIP_MD5SUM_EMMC=$(dd if=/dev/mmcblk0 bs=${EMMC_SECTOR_B} \
 skip=$((${OTA_FIP_WRITE_OFFSET})) count=$((${OTA_FIP_WRITE_SIZE})) | \
-head -c $(stat -c %s $OTA_FIP_FILE) | md5sum)
-OTA_FIP_MD5SUM_FILE=$(dd if=${OTA_FIP_FILE} | md5sum)
+head -c $(stat -c %s "$OTA_FIP_FILE") | md5sum)
+OTA_FIP_MD5SUM_FILE=$(dd if="${OTA_FIP_FILE}" | md5sum)
 if [[ "$OTA_FIP_MD5SUM_EMMC" != "$OTA_FIP_MD5SUM_FILE" ]]; then
     panic "check fip md5sum for emmc [$OTA_FIP_MD5SUM_EMMC] and file [$OTA_FIP_MD5SUM_FILE]"
 fi
@@ -738,8 +1053,8 @@ for ((item = 0; item < ${#OTA_EMMC_FILES[@]}; item++)); do
     filename=${OTA_EMMC_FILES[$item]}
     OTA_EMMC_MD5SUM["$filename"]=$(dd if=/dev/mmcblk0 bs=$EMMC_SECTOR_B \
 skip=$((${OTA_EMMC_WRITE_OFFSET["$filename"]})) \
-count=$((${OTA_EMMC_WRITE_SIZE["$filename"]})) | head -c $(stat -c %s $filename) | md5sum)
-    OTA_EMMC_MD5SUM_FILE=$(dd if=${filename} | md5sum)
+count=$((${OTA_EMMC_WRITE_SIZE["$filename"]})) | head -c $(stat -c %s "$filename") | md5sum)
+    OTA_EMMC_MD5SUM_FILE=$(dd if="$filename" | md5sum)
     if [[ "${OTA_EMMC_MD5SUM["$filename"]}" != "$OTA_EMMC_MD5SUM_FILE" ]]; then
         panic "check file $filename md5sum for emmc [${OTA_EMMC_MD5SUM["$filename"]}] \
 and file [$OTA_EMMC_MD5SUM_FILE]"
@@ -749,7 +1064,7 @@ done
 OTA_UPDATE_CMD_MD5=$(dd if=/dev/mmcblk0 bs=$EMMC_SECTOR_B \
 skip=${OTA_UPDATE_SCRIPT_FILE_OFFSET} \
 count=${OTA_UPDATE_SCRIPT_FILE_SIZE} \
-| head -c $(stat -c %s $OTA_UPDATE_SCRIPT_FILE.scr) | md5sum | awk -F' ' '{print $1}')
+| head -c $(stat -c %s "$OTA_UPDATE_SCRIPT_FILE.scr") | md5sum | awk -F' ' '{print $1}')
 if [[ "$OTA_UPDATE_SCRIPT_FILE_MD5" != "$OTA_UPDATE_CMD_MD5" ]]; then
     panic "check file $OTA_UPDATE_SCRIPT_FILE.scr md5sum for emmc [${OTA_UPDATE_SCRIPT_FILE_MD5}] \
 and file [$OTA_UPDATE_CMD_MD5]"
@@ -759,8 +1074,19 @@ echo "[INFO] chack pack md5sum on emmc success"
 
 set >>"$LOGFILE"
 if [[ "$LAST_PART_NOT_FLASH" == "1" ]]; then
-    if [ -f gpt.gz.bak ]; then
-        mv gpt.gz.bak gpt.gz
+    if [ -f gpt.gz.ota_update_bak ]; then
+        mv gpt.gz.ota_update_bak gpt.gz
+    fi
+fi
+if [[ "$SHELL_NEED_AUTOBOOT_ONCE" != "" ]]; then
+    if [[ -d "${WORD_DIR_ROOTFS_RW_REPACK}" ]]; then
+        umount "${WORD_DIR_ROOTFS_RW_REPACK}/rootfs_rw_part_dir" 2>/dev/null
+        if [[ "$(ls "$WORK_DIR"/rootfs_rw.*-of-*.gz.bak 2>/dev/null | wc -l)" != "0" ]]; then
+            pushd "${WORK_DIR}"
+                rm -f rootfs_rw.*-of-*.gz
+                for f in rootfs_rw.*-of-*.gz.bak; do mv "$f" "${f%.bak}"; done
+            popd
+        fi
     fi
 fi
 popd #sdcard
@@ -768,8 +1094,27 @@ sync
 echo "[INFO] Upgrade preparation is complete. Please restart the device to begin the upgrade."
 touch /dev/shm/ota_success_flag
 sync
+# 保留数据模式下，最后一个分区要在下次开机时由 resize-helper 离线扩回去，而 f2fs 的
+# resize.f2fs 拒绝在「非正常卸载」的文件系统上工作（checkpoint 缺 CP_UMOUNT_FLAG 时直接以
+# "Mount unclean image to replay log first" 退出）。本脚本收尾是 reboot -f，不会卸载任何东西，
+# 所以这里必须先把最后一个分区干净卸掉，否则首启 /data 扩不回分区满。
+if [[ "$LAST_PART_NOT_FLASH" == "1" ]]; then
+    cd /
+    for _ota_i in 1 2 3; do
+        umount "${OTA_LAST_DEVICE}" 2>/dev/null && break
+        sync
+        sleep 1
+    done
+    if [[ "$(df | grep "${OTA_LAST_DEVICE}" | wc -l)" == "0" ]]; then
+        echo "[INFO] umount ${OTA_LAST_DEVICE} done, keep it clean for the offline resize on boot"
+    else
+        echo "[WARN] umount ${OTA_LAST_DEVICE} failed, its filesystem may stay unclean and the \
+offline resize on next boot may be refused"
+    fi
+fi
+sync
 # You can uncomment the line below to automatically reboot after the OTA preparation is complete.
-# reboot -f
+reboot -f
 while true; do
     wall "[OTA] Upgrade preparation is complete. Please restart the device to begin the upgrade."
     sleep 5

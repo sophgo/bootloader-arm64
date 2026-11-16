@@ -31,6 +31,9 @@ oom_fault_until=0      # epoch seconds until OOM fault hold expires
 prev_hung=-1
 hung_fault_until=0      # epoch seconds until hung-task fault hold expires
 tick=0                  # loop counter, OOM/hung sampled every 5 ticks
+prev_nvme_io=-1          # NVMe cumulative I/O count, -1=uninit
+nvme_io_idle=0           # idle cycles since last I/O
+nvme_flicker_active=0    # 1=green flicker active
 
 while true; do
     if [ ! -f "$temp_alarm_file" ]; then
@@ -68,7 +71,29 @@ while true; do
         fi
     fi
 
-    if busybox lsscsi | grep -q "ATA"; then
+    if [ -e /dev/nvme0n1 ]; then
+        if df -h | grep -q "nvme0n1"; then
+            if [ $ssd_state -ne 1 ]; then
+                (
+                    echo "ssd normal state"
+                    sleep 0.1
+                ) | telnet 127.0.0.1 $s_port &>temp.log
+                grep "Connected to" temp.log
+                if [ $? -eq 0 ]; then
+                    ssd_state=1
+                fi
+            fi
+        else
+            (
+                echo "ssd mount failed"
+                sleep 0.1
+            ) | telnet 127.0.0.1 $s_port &>temp.log
+            grep "Connected to" temp.log
+            if [ $? -eq 0 ]; then
+                ssd_state=3
+            fi
+        fi
+    elif busybox lsscsi | grep -q "ATA"; then
         if df -h | grep -q "sda"; then
             if [ $ssd_state -ne 1 ]; then
                 (
@@ -99,6 +124,26 @@ while true; do
         if [ $? -eq 0 ]; then
             ssd_state=2
         fi
+    fi
+
+    # ---- NVMe SSD I/O polling (diskstats, SATA trigger incompatible with NVMe) ----
+    if [ "$ssd_state" -eq 1 ] && [ -e /dev/nvme0n1 ]; then
+        cur_nvme_io=$(grep -w nvme0n1 /proc/diskstats 2>/dev/null | awk '{print $4+$8}')
+        [ -z "$cur_nvme_io" ] && cur_nvme_io=0
+        if [ "$prev_nvme_io" -ge 0 ] && [ "$cur_nvme_io" -gt "$prev_nvme_io" ]; then
+            nvme_io_idle=0
+            if [ "$nvme_flicker_active" -eq 0 ]; then
+                ( echo "A2_SSD_STATUS_LED flicker 0.25"; sleep 0.1 ) | telnet 127.0.0.1 $s_port &>temp.log
+                nvme_flicker_active=1
+            fi
+        else
+            nvme_io_idle=$((nvme_io_idle + 1))
+            if [ "$nvme_io_idle" -ge 2 ] && [ "$nvme_flicker_active" -eq 1 ]; then
+                ( echo "A2_SSD_STATUS_LED flicker 0"; sleep 0.1; echo "ssd normal state"; sleep 0.1 ) | telnet 127.0.0.1 $s_port &>temp.log
+                nvme_flicker_active=0
+            fi
+        fi
+        prev_nvme_io=$cur_nvme_io
     fi
 
     stat=$(busybox devmem 0x0502601c)
