@@ -11,9 +11,9 @@ case "$cpu_model" in
     cv84x6) hw_chip="CV84X6" ;;
 esac
 if [ -n "$hw_chip" ]; then
-    echo "SophonSDK($hw_chip) 2.3"
+    echo "SophonSDK($hw_chip) 2.4"
 else
-    echo "SophonSDK($chip) 2.3"
+    echo "SophonSDK($chip) 2.4"
 fi
 
 #soc mode
