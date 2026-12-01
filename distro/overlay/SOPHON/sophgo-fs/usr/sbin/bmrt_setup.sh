@@ -66,7 +66,13 @@ function install_prepackages()
 		systemctl restart rc-local.service
 
 		#enable ssh service and disable ssh socket serveice
-		sed -i "/RuntimeDirectory=sshd/a RuntimeDirectoryPreserve=yes" /lib/systemd/system/ssh.service
+		ssh_unit=/lib/systemd/system/ssh.service
+		tmp=$(mktemp)
+		if sed "/RuntimeDirectory=sshd/a RuntimeDirectoryPreserve=yes" "$ssh_unit" > "$tmp" && [ -s "$tmp" ]; then
+			cat "$tmp" > "$ssh_unit"
+		fi
+		rm -f "$tmp"
+		systemctl daemon-reload
 		systemctl stop ssh.socket
 		systemctl disable ssh.socket
 		systemctl enable ssh.service
